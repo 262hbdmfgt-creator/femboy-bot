@@ -796,3 +796,73 @@ async def card_craft_callback(
         await callback.message.answer(text)
 
     await answer_callback(callback)
+
+from aiogram.types import InputMediaPhoto
+
+@router.message(lambda message: command_is(message, "мои карты", "альбом"))
+async def my_cards_album_cmd(message: Message) -> None:
+    await show_card_album_page(message, message.from_user.id, page=0)
+
+async def show_card_album_page(event, user_id: int, page: int):
+    async with connect() as db:
+        async with db.execute(
+            """
+            SELECT c.id, c.file_id, c.rarity, c.description, i.count
+            FROM inventory i
+            JOIN cards c ON c.id = i.card_id
+            WHERE i.user_id = ?
+            ORDER BY c.id ASC
+            """,
+            (user_id,),
+        ) as cursor:
+            cards = await cursor.fetchall()
+
+    if not cards:
+        msg = "🎴 У тебя пока нет коллекционных карт!"
+        if isinstance(event, CallbackQuery):
+            await answer_callback(event, msg, alert=True)
+        else:
+            await event.answer(msg)
+        return
+
+    total = len(cards)
+    page = page % total  # Зацикливание страниц
+    card = cards[page]
+
+    text = (
+        f"🎴✨ <b>АЛЬБОМ КАРТ ({page + 1}/{total})</b> ✨🎴\n\n"
+        f"🆔 Номер: <b>#{card['id']}</b>\n"
+        f"🏷 Редкость: <b>{esc(card['rarity'])}</b>\n"
+        f"📦 В наличии: <b>{card['count']} шт.</b>\n"
+        f"📝 Описание: <i>{esc(card['description'] or 'Отсутствует')}</i>"
+    )
+
+    markup = InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(text="◀️ Назад", callback_data=f"album:{page - 1}"),
+                InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data="album:noop"),
+                InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"album:{page + 1}"),
+            ]
+        ]
+    )
+
+    if isinstance(event, CallbackQuery):
+        try:
+            await event.message.edit_media(
+                media=InputMediaPhoto(media=card["file_id"], caption=text, parse_mode="HTML"),
+                reply_markup=markup,
+            )
+        except Exception:
+            pass
+        await answer_callback(event)
+    else:
+        await event.answer_photo(photo=card["file_id"], caption=text, reply_markup=markup)
+
+@router.callback_query(F.data.startswith("album:"))
+async def album_pagination_callback(callback: CallbackQuery):
+    if callback.data == "album:noop":
+        await answer_callback(callback)
+        return
+    page = int(callback.data.split(":")[1])
+    await show_card_album_page(callback, callback.from_user.id, page=page)
