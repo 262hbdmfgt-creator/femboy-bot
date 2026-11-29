@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import logging
@@ -13,6 +14,7 @@ from utils import (
     command_is,
     display_name,
     edit_message_safely,
+    format_date,
     format_duration,
     safe_float,
     safe_int,
@@ -20,7 +22,6 @@ from utils import (
 
 router = Router()
 logger = logging.getLogger("femboy_bot.artifacts")
-
 
 SHIELD_LABELS = {
     "weak": "слабый",
@@ -42,7 +43,6 @@ async def is_vip(user_id: int) -> bool:
             (user_id,),
         ) as cursor:
             row = await cursor.fetchone()
-
     return bool(row and safe_float(row["vip_until"]) > now())
 
 
@@ -53,12 +53,12 @@ async def artifact_rows(
     async with connect() as db:
         async with db.execute(
             """
-            SELECT subtype, amount, blocked_until
+            SELECT subtype, amount, blocked_until, created_at
             FROM artifacts
             WHERE user_id = ?
-              AND artifact_type = ?
-              AND amount > 0
-            ORDER BY subtype
+            AND artifact_type = ?
+            AND amount > 0
+            ORDER BY created_at DESC
             """,
             (user_id, artifact_type),
         ) as cursor:
@@ -86,9 +86,10 @@ async def send_artifacts(
     if not rows:
         lines.append("💔 Пока таких предметов нет!")
     else:
-        for row in rows:
+        for idx, row in enumerate(rows, 1):
             subtype = str(row["subtype"] or "")
             amount = safe_int(row["amount"])
+            date_str = format_date(row["created_at"]) if row["created_at"] else "Неизвестно"
 
             label = (
                 f"{SHIELD_LABELS.get(subtype, subtype)} щит"
@@ -101,7 +102,7 @@ async def send_artifacts(
             )
 
             lines.append(
-                f"• {label}: <b>{amount}</b>"
+                f"{idx}. {label}: <b>{amount}</b> (получен: <i>{date_str}</i>)"
             )
 
             blocked_until = safe_float(
@@ -118,21 +119,21 @@ async def send_artifacts(
 
 
 @router.message(
-    lambda message: command_is(message, "мои клинки")
+    lambda message: command_is(message, "мои клинки", "клинки")
 )
 async def blades_command(message: Message) -> None:
     await send_artifacts(message, "blade")
 
 
 @router.message(
-    lambda message: command_is(message, "моя броня")
+    lambda message: command_is(message, "моя броня", "броня")
 )
 async def armor_command(message: Message) -> None:
     await send_artifacts(message, "armor")
 
 
 @router.message(
-    lambda message: command_is(message, "мои щиты")
+    lambda message: command_is(message, "мои щиты", "щиты")
 )
 async def shields_command(message: Message) -> None:
     await send_artifacts(message, "shield")
@@ -227,7 +228,7 @@ async def shield_craft_callback(
                 )
                 VALUES (?, 'armor', '', 1, ?)
                 ON CONFLICT(user_id, artifact_type, subtype)
-                DO UPDATE SET amount = amount + 1
+                DO UPDATE SET amount = amount + 1, created_at = excluded.created_at
                 """,
                 (user_id, now()),
             )
@@ -239,7 +240,7 @@ async def shield_craft_callback(
                 )
                 VALUES (?, 'shield', ?, 1, ?)
                 ON CONFLICT(user_id, artifact_type, subtype)
-                DO UPDATE SET amount = amount + 1
+                DO UPDATE SET amount = amount + 1, created_at = excluded.created_at
                 """,
                 (user_id, target, now()),
             )
@@ -374,7 +375,7 @@ async def profile_artifact_callback(
     if not rows:
         lines.append("💔 Пока предметов нет!")
     else:
-        for row in rows:
+        for idx, row in enumerate(rows, 1):
             subtype = str(row["subtype"] or "")
             label = (
                 f"{SHIELD_LABELS.get(subtype, subtype)} щит"
@@ -382,7 +383,7 @@ async def profile_artifact_callback(
                 else artifact_type
             )
             lines.append(
-                f"• {label}: <b>{safe_int(row['amount'])}</b>"
+                f"{idx}. {label}: <b>{safe_int(row['amount'])}</b>"
             )
 
     await edit_message_safely(
@@ -398,23 +399,24 @@ async def consume_one_artifact(
     artifact_type: str,
     subtype: str = "",
 ) -> bool:
+    # Тратим 1 предмет и автоматически удаляем записи, если количество стало <= 0
     result = await db.execute(
         """
         UPDATE artifacts
         SET amount = amount - 1
         WHERE user_id = ?
-          AND artifact_type = ?
-          AND subtype = ?
-          AND amount > 0
+        AND artifact_type = ?
+        AND subtype = ?
+        AND amount > 0
         """,
         (user_id, artifact_type, subtype),
     )
-
+    await db.execute("DELETE FROM artifacts WHERE amount <= 0")
     return result.rowcount == 1
 
 
 @router.message(
-    lambda message: command_is(message, "клинок")
+    lambda message: command_is(message, "клинок", "атака", "attack", "удар")
 )
 async def blade_attack_command(message: Message) -> None:
     if not message.reply_to_message:
@@ -599,7 +601,6 @@ async def blade_attack_command(message: Message) -> None:
                             )
 
             if reflected:
-                # Отражение не расходует клинок, только блокирует его.
                 await db.execute(
                     """
                     UPDATE artifacts
@@ -627,7 +628,6 @@ async def blade_attack_command(message: Message) -> None:
                 )
 
         if not reflected:
-            # Броня проверяется только если щит не отразил атаку.
             async with db.execute(
                 """
                 SELECT amount
@@ -675,21 +675,7 @@ async def blade_attack_command(message: Message) -> None:
                         10 if attacker_vip else 50,
                         60 if attacker_vip else 150,
                     )
-                    penalty = min(
-                        penalty,
-                        safe_int(
-                            (
-                                await db.execute(
-                                    "SELECT femcoins FROM users WHERE user_id = ?",
-                                    (attacker_id,),
-                                )
-                            ).fetchone()
-                        )
-                        if False
-                        else penalty,
-                    )
 
-                    # Списываем только имеющийся баланс.
                     async with db.execute(
                         """
                         SELECT femcoins
@@ -745,74 +731,73 @@ async def blade_attack_command(message: Message) -> None:
 
                 reflected = True
 
-            if not reflected:
-                # Кража и запрет сбора карт.
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET femcoins = femcoins - ?
-                    WHERE user_id = ?
-                      AND femcoins >= ?
-                    """,
-                    (
-                        theft,
-                        victim_id,
-                        theft,
-                    ),
-                )
+        if not reflected:
+            await db.execute(
+                """
+                UPDATE users
+                SET femcoins = femcoins - ?
+                WHERE user_id = ?
+                  AND femcoins >= ?
+                """,
+                (
+                    theft,
+                    victim_id,
+                    theft,
+                ),
+            )
 
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET femcoins = femcoins + ?
-                    WHERE user_id = ?
-                    """,
-                    (
-                        theft,
-                        attacker_id,
-                    ),
-                )
+            await db.execute(
+                """
+                UPDATE users
+                SET femcoins = femcoins + ?
+                WHERE user_id = ?
+                """,
+                (
+                    theft,
+                    attacker_id,
+                ),
+            )
 
-                victim_vip = (
-                    safe_float(victim_row["vip_until"])
-                    > current_time
-                )
+            victim_vip = (
+                safe_float(victim_row["vip_until"])
+                > current_time
+            )
 
-                if victim_vip:
-                    duration_hours = random.choices(
-                        [1, 2, 3],
-                        weights=[25, 50, 25],
-                        k=1,
-                    )[0]
-                else:
-                    duration_hours = random.choices(
-                        [3, 6, 9],
-                        weights=[60, 30, 10],
-                        k=1,
-                    )[0]
+            if victim_vip:
+                duration_hours = random.choices(
+                    [1, 2, 3],
+                    weights=[25, 50, 25],
+                    k=1,
+                )[0]
+            else:
+                duration_hours = random.choices(
+                    [3, 6, 9],
+                    weights=[60, 30, 10],
+                    k=1,
+                )[0]
 
-                await db.execute(
-                    """
-                    UPDATE users
-                    SET attack_block_until = MAX(
-                        attack_block_until,
-                        ?
-                    )
-                    WHERE user_id = ?
-                    """,
-                    (
-                        current_time + duration_hours * 3600,
-                        victim_id,
-                    ),
+            await db.execute(
+                """
+                UPDATE users
+                SET attack_block_until = MAX(
+                    attack_block_until,
+                    ?
                 )
+                WHERE user_id = ?
+                """,
+                (
+                    current_time + duration_hours * 3600,
+                    victim_id,
+                ),
+            )
 
-                result_lines.append(
-                    f"💰 Украдено: <b>{theft} 🪙</b>."
-                )
-                result_lines.append(
-                    "🚫 Запрет сбора карт: "
-                    f"<b>{duration_hours} ч.</b>."
-                )
+            result_lines.append(
+                f"💰 Украдено: <b>{theft} 🪙</b>."
+            )
+            result_lines.append(
+                "🚫 Запрет сбора карт: "
+                f"<b>{duration_hours} ч.</b>."
+            )
 
         await db.execute(
             """
@@ -822,6 +807,15 @@ async def blade_attack_command(message: Message) -> None:
             """,
             (attacker_id,),
         )
+
+    # Прогресс квестов
+    try:
+        from handlers.quests import update_quest_progress
+        await update_quest_progress(attacker_id, "attack", 1)
+        if theft > 0:
+            await update_quest_progress(attacker_id, "coins", theft)
+    except Exception:
+        pass
 
     await message.answer(
         "🗡️💥 <b>АТАКА КЛИНКОМ!</b>\n\n"
