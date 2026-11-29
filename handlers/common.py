@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import logging
@@ -30,11 +31,9 @@ from utils import (
 router = Router()
 logger = logging.getLogger("femboy_bot.common")
 
-
 DAILY_NORMAL_SECONDS = 24 * 3600
 DAILY_VIP_SECONDS = 22 * 3600
 MAX_DAILY_STREAK = 30
-
 
 RARITIES = [
     "Редкое",
@@ -44,7 +43,6 @@ RARITIES = [
     "Фембойский артефакт",
     "Редчайший фем",
 ]
-
 
 def league_stage_level(
     level: int,
@@ -621,7 +619,6 @@ async def start_command(
         await show_shop(message)
         return
 
-
     if is_new and referrer_id:
         referrer = await referral_reward_for_new_user(
             message.from_user.id
@@ -685,26 +682,9 @@ async def bonus_check_callback(
         )
         return
 
-    # В aiogram 3 статус member.status может быть объектом Enum (ChatMemberStatus),
-    # поэтому приводим к строке и берем значение .value
     status_str = str(getattr(member.status, "value", member.status)).lower()
 
     if status_str not in {
-        "creator",
-        "administrator",
-        "member",
-        "restricted",
-    }:
-        await answer_callback(
-            callback,
-            "Сначала подпишись на канал 💖",
-            alert=True,
-        )
-        return
-
-
-
-    if str(member.status) not in {
         "creator",
         "administrator",
         "member",
@@ -762,7 +742,6 @@ async def bonus_check_callback(
             WHERE user_id = ?
             """,
             (
-                current_time,
                 current_time,
                 current_time + 3 * 3600,
                 user_id,
