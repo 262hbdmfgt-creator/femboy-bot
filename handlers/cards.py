@@ -484,13 +484,22 @@ async def fem_command(message: Message) -> None:
                 skips = 0
 
             if elapsed < cooldown:
-                if skips <= 0:
-                    remaining = int(cooldown - elapsed)
-                    await message.answer(
-                        "⏳💖 <b>Ещё рано!</b>\n"
-                        f"До следующей карты: <b>{remaining} сек.</b>"
-                    )
-                    return
+            remaining_sec = int(cooldown - elapsed)
+            hours = remaining_sec // 3600
+            minutes = (remaining_sec % 3600) // 60
+
+            if hours > 0:
+                time_str = f"<b>{hours} ч {minutes} мин</b>"
+            else:
+                time_str = f"<b>{minutes} мин</b>"
+
+            await message.answer(
+                f"⏳✨ <b>ЕЩЁ РАНО!</b> ✨⏳\n\n"
+                f"💖 Выбивать фембоев можно через: {time_str}"
+            )
+            return
+
+
 
                 skips -= 1
                 await db.execute(
