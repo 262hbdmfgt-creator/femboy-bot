@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import time
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Optional
 
 import aiosqlite
 
@@ -18,12 +18,10 @@ def now() -> float:
 async def connect():
     db = await aiosqlite.connect(DATABASE_PATH, timeout=30.0)
     db.row_factory = aiosqlite.Row
-
     await db.execute("PRAGMA journal_mode=WAL")
     await db.execute("PRAGMA synchronous=NORMAL")
     await db.execute("PRAGMA foreign_keys=ON")
     await db.execute("PRAGMA busy_timeout=30000")
-
     try:
         yield db
     finally:
@@ -41,8 +39,6 @@ async def transaction():
             raise
 
 
-
-
 async def _columns(db: aiosqlite.Connection, table: str) -> set[str]:
     async with db.execute(f"PRAGMA table_info({table})") as cursor:
         rows = await cursor.fetchall()
@@ -56,12 +52,77 @@ async def _add_columns(
 ) -> None:
     existing = await _columns(db, table)
     for name, definition in definitions.items():
-        if name in existing:
+        if name not in existing:
+            await db.execute(
+                f"ALTER TABLE {table} ADD COLUMN {name} {definition}"
+            )
+
+
+async def _merge_duplicate_inventory(db: aiosqlite.Connection) -> None:
+    async with db.execute(
+        """
+        SELECT user_id, card_id, SUM(count) AS total
+        FROM inventory
+        GROUP BY user_id, card_id
+        HAVING COUNT(*) > 1
+        """
+    ) as cursor:
+        duplicates = await cursor.fetchall()
+
+    for duplicate in duplicates:
+        user_id = int(duplicate["user_id"])
+        card_id = int(duplicate["card_id"])
+        total = int(duplicate["total"] or 0)
+        async with db.execute(
+            "SELECT id FROM inventory WHERE user_id = ? AND card_id = ? ORDER BY id",
+            (user_id, card_id),
+        ) as cursor:
+            rows = await cursor.fetchall()
+        if not rows:
             continue
-        try:
-            await db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
-        except Exception:
+        await db.execute(
+            "UPDATE inventory SET count = ? WHERE id = ?",
+            (total, int(rows[0]["id"])),
+        )
+        for row in rows[1:]:
+            await db.execute("DELETE FROM inventory WHERE id = ?", (int(row["id"]),))
+
+
+async def _merge_duplicate_artifacts(db: aiosqlite.Connection) -> None:
+    async with db.execute(
+        """
+        SELECT user_id, artifact_type, subtype, SUM(amount) AS total
+        FROM artifacts
+        GROUP BY user_id, artifact_type, subtype
+        HAVING COUNT(*) > 1
+        """
+    ) as cursor:
+        duplicates = await cursor.fetchall()
+
+    for duplicate in duplicates:
+        key = (
+            int(duplicate["user_id"]),
+            str(duplicate["artifact_type"]),
+            str(duplicate["subtype"] or ""),
+        )
+        total = int(duplicate["total"] or 0)
+        async with db.execute(
+            """
+            SELECT id FROM artifacts
+            WHERE user_id = ? AND artifact_type = ? AND subtype = ?
+            ORDER BY id
+            """,
+            key,
+        ) as cursor:
+            rows = await cursor.fetchall()
+        if not rows:
             continue
+        await db.execute(
+            "UPDATE artifacts SET amount = ? WHERE id = ?",
+            (total, int(rows[0]["id"])),
+        )
+        for row in rows[1:]:
+            await db.execute("DELETE FROM artifacts WHERE id = ?", (int(row["id"]),))
 
 
 async def init_db() -> None:
@@ -135,7 +196,10 @@ async def init_db() -> None:
                 chat_type TEXT NOT NULL DEFAULT '',
                 inactivity_interval REAL NOT NULL DEFAULT 3600,
                 last_activity REAL NOT NULL DEFAULT 0,
-                last_chest_at REAL NOT NULL DEFAULT 0
+                last_chest_at REAL NOT NULL DEFAULT 0,
+                last_dungeon_at REAL NOT NULL DEFAULT 0,
+                last_permission_reminder_at REAL NOT NULL DEFAULT 0,
+                last_permission_check_at REAL NOT NULL DEFAULT 0
             );
 
             CREATE TABLE IF NOT EXISTS group_rewards (
@@ -297,14 +361,64 @@ async def init_db() -> None:
                 payload TEXT NOT NULL DEFAULT '{}',
                 expires_at REAL NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS dungeon_runs (
+                dungeon_id TEXT PRIMARY KEY,
+                chat_id INTEGER NOT NULL,
+                message_id INTEGER,
+                difficulty TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'lobby',
+                slots INTEGER NOT NULL DEFAULT 1,
+                created_at REAL NOT NULL,
+                expires_at REAL NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS dungeon_participants (
+                dungeon_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                joined_at REAL NOT NULL,
+                settled INTEGER NOT NULL DEFAULT 0,
+                contribution INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY(dungeon_id, user_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS dungeon_run_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                dungeon_id TEXT NOT NULL,
+                user_id INTEGER NOT NULL,
+                success INTEGER NOT NULL DEFAULT 0,
+                coins_awarded INTEGER NOT NULL DEFAULT 0,
+                coins_lost INTEGER NOT NULL DEFAULT 0,
+                experience_awarded INTEGER NOT NULL DEFAULT 0,
+                loot_json TEXT NOT NULL DEFAULT '[]',
+                settled_at REAL NOT NULL,
+                UNIQUE(dungeon_id, user_id)
+            );
             """
         )
 
+        # Add columns missing from older databases without replacing user data.
         await _add_columns(
             db,
             "users",
             {
+                "custom_cd_hours": "REAL NOT NULL DEFAULT 3",
+                "custom_cd_expires": "REAL NOT NULL DEFAULT 0",
+                "daily_streak": "INTEGER NOT NULL DEFAULT 0",
+                "last_daily_time": "REAL NOT NULL DEFAULT 0",
+                "referred_by": "INTEGER NOT NULL DEFAULT 0",
+                "referral_reward_given": "INTEGER NOT NULL DEFAULT 0",
+                "vip_until": "REAL NOT NULL DEFAULT 0",
+                "luck_expires": "REAL NOT NULL DEFAULT 0",
+                "cd_resets_count": "INTEGER NOT NULL DEFAULT 0",
+                "cd_reset_expires": "REAL NOT NULL DEFAULT 0",
+                "channel_bonus_claimed": "INTEGER NOT NULL DEFAULT 0",
+                "last_weekly_bonus": "REAL NOT NULL DEFAULT 0",
+                "attack_block_until": "REAL NOT NULL DEFAULT 0",
+                "blade_hidden": "INTEGER NOT NULL DEFAULT 0",
+                "armor_hidden": "INTEGER NOT NULL DEFAULT 0",
                 "shield_hidden": "INTEGER NOT NULL DEFAULT 0",
+                "first_seen": "REAL NOT NULL DEFAULT 0",
                 "experience": "INTEGER NOT NULL DEFAULT 0",
                 "level": "INTEGER NOT NULL DEFAULT 1",
                 "league_index": "INTEGER NOT NULL DEFAULT 0",
@@ -314,108 +428,49 @@ async def init_db() -> None:
                 "last_group_chat_id": "INTEGER",
             },
         )
-
         await _add_columns(
             db,
             "chats",
             {
+                "chat_type": "TEXT NOT NULL DEFAULT ''",
+                "inactivity_interval": "REAL NOT NULL DEFAULT 3600",
                 "last_activity": "REAL NOT NULL DEFAULT 0",
                 "last_chest_at": "REAL NOT NULL DEFAULT 0",
+                "last_dungeon_at": "REAL NOT NULL DEFAULT 0",
+                "last_permission_reminder_at": "REAL NOT NULL DEFAULT 0",
+                "last_permission_check_at": "REAL NOT NULL DEFAULT 0",
             },
         )
-
         await _add_columns(
             db,
             "clans",
             {
+                "clan_coins": "INTEGER NOT NULL DEFAULT 0",
+                "level": "INTEGER NOT NULL DEFAULT 1",
+                "experience": "INTEGER NOT NULL DEFAULT 0",
                 "updated_at": "REAL NOT NULL DEFAULT 0",
                 "deleted_at": "REAL",
                 "owner_change_locked_until": "REAL NOT NULL DEFAULT 0",
             },
         )
 
-        async with db.execute(
-            """
-            SELECT user_id, card_id, SUM(count) AS total
-            FROM inventory
-            GROUP BY user_id, card_id
-            HAVING COUNT(*) > 1
-            """
-        ) as cursor:
-            duplicates = await cursor.fetchall()
-
-        for duplicate in duplicates:
-            u_id = int(duplicate["user_id"])
-            c_id = int(duplicate["card_id"])
-            total = int(duplicate["total"])
-
-            async with db.execute(
-                "SELECT id FROM inventory WHERE user_id = ? AND card_id = ? ORDER BY id",
-                (u_id, c_id),
-            ) as c:
-                rows = await c.fetchall()
-
-            if rows:
-                keep_id = int(rows[0]["id"])
-                await db.execute("UPDATE inventory SET count = ? WHERE id = ?", (total, keep_id))
-                del_ids = [int(r["id"]) for r in rows[1:]]
-                if del_ids:
-                    pl = ",".join("?" for _ in del_ids)
-                    await db.execute(f"DELETE FROM inventory WHERE id IN ({pl})", del_ids)
-
-        async with db.execute(
-            """
-            SELECT user_id, artifact_type, subtype, SUM(amount) AS total
-            FROM artifacts
-            GROUP BY user_id, artifact_type, subtype
-            HAVING COUNT(*) > 1
-            """
-        ) as cursor:
-            dup_art = await cursor.fetchall()
-
-        for d in dup_art:
-            u_id = int(d["user_id"])
-            a_type = str(d["artifact_type"])
-            sub = str(d["subtype"] or "")
-            total = int(d["total"] or 0)
-
-            async with db.execute(
-                """
-                SELECT id FROM artifacts
-                WHERE user_id = ? AND artifact_type = ? AND subtype = ?
-                ORDER BY id
-                """,
-                (u_id, a_type, sub),
-            ) as c:
-                rows = await c.fetchall()
-
-            if rows:
-                keep_id = int(rows[0]["id"])
-                await db.execute("UPDATE artifacts SET amount = ? WHERE id = ?", (total, keep_id))
-                del_ids = [int(r["id"]) for r in rows[1:]]
-                if del_ids:
-                    pl = ",".join("?" for _ in del_ids)
-                    await db.execute(f"DELETE FROM artifacts WHERE id IN ({pl})", del_ids)
+        await _merge_duplicate_inventory(db)
+        await _merge_duplicate_artifacts(db)
 
         await db.execute(
-            """
-            UPDATE users SET first_seen = ?
-            WHERE first_seen IS NULL OR first_seen = 0
-            """,
+            "UPDATE users SET first_seen = ? WHERE first_seen IS NULL OR first_seen = 0",
             (now(),),
         )
-
         await db.execute(
-            """
-            UPDATE clans SET updated_at = created_at
-            WHERE updated_at IS NULL OR updated_at = 0
-            """
+            "UPDATE clans SET updated_at = created_at WHERE updated_at IS NULL OR updated_at = 0"
         )
 
         await db.executescript(
             """
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_user_card ON inventory(user_id, card_id);
-            CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_unique ON artifacts(user_id, artifact_type, subtype);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_inventory_user_card
+                ON inventory(user_id, card_id);
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_artifacts_unique
+                ON artifacts(user_id, artifact_type, subtype);
             CREATE INDEX IF NOT EXISTS idx_inventory_user ON inventory(user_id);
             CREATE INDEX IF NOT EXISTS idx_inventory_card ON inventory(card_id);
             CREATE INDEX IF NOT EXISTS idx_artifacts_user ON artifacts(user_id);
@@ -423,9 +478,14 @@ async def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_quests_user_date ON clan_quests(user_id, quest_date);
             CREATE INDEX IF NOT EXISTS idx_logs_timestamp ON logs(timestamp);
             CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
+            CREATE INDEX IF NOT EXISTS idx_dungeon_chat_status
+                ON dungeon_runs(chat_id, status);
+            CREATE INDEX IF NOT EXISTS idx_dungeon_expiry
+                ON dungeon_runs(status, expires_at);
+            CREATE INDEX IF NOT EXISTS idx_dungeon_participants_user
+                ON dungeon_participants(user_id);
             """
         )
-
         await db.commit()
 
 
@@ -440,7 +500,10 @@ async def ensure_user(
         referred_by = 0
 
     async with transaction() as db:
-        async with db.execute("SELECT user_id FROM users WHERE user_id = ?", (user_id,)) as cursor:
+        async with db.execute(
+            "SELECT user_id FROM users WHERE user_id = ?",
+            (user_id,),
+        ) as cursor:
             existing = await cursor.fetchone()
 
         if existing:
@@ -462,7 +525,10 @@ async def ensure_user(
 
 async def get_user(user_id: int) -> Optional[aiosqlite.Row]:
     async with connect() as db:
-        async with db.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)) as cursor:
+        async with db.execute(
+            "SELECT * FROM users WHERE user_id = ?",
+            (user_id,),
+        ) as cursor:
             return await cursor.fetchone()
 
 
@@ -487,17 +553,22 @@ async def add_coins(user_id: int, amount: int) -> None:
 
 async def get_setting(key: str) -> Optional[str]:
     async with connect() as db:
-        async with db.execute("SELECT value FROM settings WHERE key = ?", (key,)) as cursor:
+        async with db.execute(
+            "SELECT value FROM settings WHERE key = ?",
+            (key,),
+        ) as cursor:
             row = await cursor.fetchone()
-    return str(row["value"]) if row else None
+    return str(row["value"]) if row and row["value"] is not None else None
 
 
 async def set_setting(key: str, value: str) -> None:
     async with transaction() as db:
         await db.execute(
             """
-            INSERT INTO settings(key, value) VALUES (?, ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            INSERT INTO settings(key, value)
+            VALUES (?, ?)
+            ON CONFLICT(key)
+            DO UPDATE SET value = excluded.value
             """,
             (key, value),
         )
