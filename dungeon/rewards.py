@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 from __future__ import annotations
 
+import json
 import random
 from dataclasses import dataclass
-from typing import Optional
 
 from database import now, transaction
 from dungeon.constants import DUNGEONS, a_death_penalty
@@ -20,8 +20,6 @@ class RunResult:
     loot: tuple[str, ...]
 
 
-# These reward values are initial balancing defaults. Adjust them after
-# playtesting; the server, not the Mini App client, must calculate rewards.
 BASE_COIN_REWARDS = {
     "E": (5, 15),
     "D": (20, 60),
@@ -56,7 +54,7 @@ LOOT_BY_DIFFICULTY = {
     ),
     "A": (
         "\U0001f451 \u041b\u0435\u0433\u0435\u043d\u0434\u0430\u0440\u043d\u044b\u0439 \u0430\u0440\u0442\u0435\u0444\u0430\u043a\u0442",
-        "\U0001f451 \u0421\u0435\u0440\u0434\u0446\u0435 \u0445\u0430\u0440\u0434\u043a\u043e\u0440\u0434\u043d\u043e\u0433\u043e \u0431\u043e\u0441\u0441\u0430",
+        "\U0001f451 \u0421\u0435\u0440\u0434\u0446\u0435 \u0445\u0430\u0440\u0434\u043a\u043e\u0440\u043d\u043e\u0433\u043e \u0431\u043e\u0441\u0441\u0430",
         "\U0001f451 \u041b\u0435\u0433\u0435\u043d\u0434\u0430\u0440\u043d\u044b\u0439 \u043a\u043e\u043c\u043f\u043b\u0435\u043a\u0442",
     ),
 }
@@ -68,8 +66,6 @@ def roll_dungeon_loot(difficulty: str) -> tuple[str, ...]:
     if not options:
         raise ValueError("Unknown dungeon difficulty")
 
-    # Results are illustrative labels until persistent equipment
-    # inventory tables and item definitions are added.
     count = 1 if difficulty in {"E", "D"} else random.choices([1, 2], weights=[75, 25], k=1)[0]
     return tuple(random.sample(options, k=min(count, len(options))))
 
@@ -87,15 +83,12 @@ def calculate_success_rewards(
     coin_min, coin_max = BASE_COIN_REWARDS[difficulty]
     xp_min, xp_max = BASE_XP_REWARDS[difficulty]
 
-    # Contribution is server-computed and clamped; it must never be accepted
-    # as trusted client input.
     contribution = max(0, min(100, int(contribution)))
     factor = 0.5 + contribution / 200
 
     coins = round(random.randint(coin_min, coin_max) * factor)
     experience = round(random.randint(xp_min, xp_max) * factor)
 
-    # Small level scaling, capped to prevent runaway rewards.
     level_factor = 1 + min(max(0, int(level) - 1), 29) * 0.01
     coins = round(coins * level_factor)
     experience = round(experience * level_factor)
@@ -104,23 +97,12 @@ def calculate_success_rewards(
 
 
 async def settle_run(
-    run_id: str,
+    dungeon_id: str,
     user_id: int,
     *,
     success: bool,
     contribution: int = 100,
 ) -> RunResult:
-    """Settle one player's solo run exactly once.
-
-    Expected schema columns:
-      dungeon_runs(run_id, status, difficulty, ...)
-      dungeon_participants(run_id, user_id, settled, contribution, ...)
-      users(user_id, femcoins, level, experience)
-      dungeon_run_results(run_id, user_id, ...)
-
-    This function intentionally requires the dungeon database migration;
-    it fails safely if those tables have not been created yet.
-    """
     current_time = now()
 
     async with transaction() as db:
@@ -128,9 +110,9 @@ async def settle_run(
             """
             SELECT difficulty, status
             FROM dungeon_runs
-            WHERE run_id = ?
+            WHERE dungeon_id = ?
             """,
-            (run_id,),
+            (dungeon_id,),
         ) as cursor:
             run = await cursor.fetchone()
 
@@ -143,9 +125,9 @@ async def settle_run(
             """
             SELECT settled, contribution
             FROM dungeon_participants
-            WHERE run_id = ? AND user_id = ?
+            WHERE dungeon_id = ? AND user_id = ?
             """,
-            (run_id, user_id),
+            (dungeon_id, user_id),
         ) as cursor:
             participant = await cursor.fetchone()
 
@@ -165,9 +147,10 @@ async def settle_run(
             raise ValueError("User not found")
 
         level = max(1, safe_int(user["level"], 1))
+        raw_contribution = safe_int(participant["contribution"])
         server_contribution = max(
             0,
-            min(100, safe_int(participant["contribution"], contribution)),
+            min(100, raw_contribution if raw_contribution > 0 else contribution),
         )
 
         coins_awarded = 0
@@ -211,31 +194,48 @@ async def settle_run(
         await db.execute(
             """
             UPDATE dungeon_participants
-            SET settled = 1
-            WHERE run_id = ? AND user_id = ? AND settled = 0
+            SET settled = 1,
+                contribution = ?
+            WHERE dungeon_id = ? AND user_id = ? AND settled = 0
             """,
-            (run_id, user_id),
+            (server_contribution, dungeon_id, user_id),
         )
 
         await db.execute(
             """
             INSERT INTO dungeon_run_results(
-                run_id, user_id, success, coins_awarded, coins_lost,
+                dungeon_id, user_id, success, coins_awarded, coins_lost,
                 experience_awarded, loot_json, settled_at
             )
             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
-                run_id,
+                dungeon_id,
                 user_id,
                 1 if success else 0,
                 coins_awarded,
                 coins_lost,
                 experience_awarded,
-                "[]" if not loot else __import__("json").dumps(loot, ensure_ascii=False),
+                json.dumps(list(loot), ensure_ascii=False),
                 current_time,
             ),
         )
+
+        async with db.execute(
+            """
+            SELECT COUNT(*) AS pending
+            FROM dungeon_participants
+            WHERE dungeon_id = ? AND user_id > 0 AND settled = 0
+            """,
+            (dungeon_id,),
+        ) as cursor:
+            pending_row = await cursor.fetchone()
+
+        if safe_int(pending_row["pending"] if pending_row else 0) == 0:
+            await db.execute(
+                "UPDATE dungeon_runs SET status = 'finished' WHERE dungeon_id = ?",
+                (dungeon_id,),
+            )
 
     return RunResult(
         success=success,
