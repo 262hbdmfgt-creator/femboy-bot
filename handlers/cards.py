@@ -501,6 +501,8 @@ async def fem_command(message: Message) -> None:
 
 
 
+
+
                 skips -= 1
                 await db.execute(
                     """
