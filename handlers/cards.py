@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 from __future__ import annotations
 
 import asyncio
@@ -10,12 +11,11 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InputMediaPhoto,
     Message,
 )
 
-from config import CHANNEL_URL
 from database import connect, now, transaction
-from keyboards import card_navigation_keyboard
 from utils import answer_callback, command_is, esc, safe_float, safe_int
 
 router = Router()
@@ -30,10 +30,7 @@ RARITIES = [
     "Редчайший фем",
 ]
 
-RARITY_INDEX = {
-    rarity: index
-    for index, rarity in enumerate(RARITIES)
-}
+RARITY_INDEX = {rarity: index for index, rarity in enumerate(RARITIES)}
 
 BASE_WEIGHTS = {
     "Редкое": 58.0,
@@ -80,13 +77,8 @@ def user_lock(user_id: int) -> asyncio.Lock:
     return _user_locks[user_id]
 
 
-async def card_keyboard(
-    bot,
-) -> InlineKeyboardMarkup:
+async def card_keyboard(bot) -> InlineKeyboardMarkup:
     bot_info = await bot.get_me()
-
-
-
     rows = [
         [
             InlineKeyboardButton(
@@ -115,25 +107,12 @@ async def card_keyboard(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-async def select_card(
-    db,
-    weights: dict[str, float],
-):
-    async with db.execute(
-        "SELECT DISTINCT rarity FROM cards"
-    ) as cursor:
+async def select_card(db, weights: dict[str, float]):
+    async with db.execute("SELECT DISTINCT rarity FROM cards") as cursor:
         available_rows = await cursor.fetchall()
 
-    available = {
-        str(row["rarity"])
-        for row in available_rows
-    }
-
-    rarities = [
-        rarity
-        for rarity in weights
-        if rarity in available
-    ]
+    available = {str(row["rarity"]) for row in available_rows}
+    rarities = [rarity for rarity in weights if rarity in available]
 
     if not rarities:
         async with db.execute(
@@ -178,11 +157,7 @@ async def select_card(
         return await cursor.fetchone()
 
 
-async def add_card_to_inventory(
-    db,
-    user_id: int,
-    card_id: int,
-) -> bool:
+async def add_card_to_inventory(db, user_id: int, card_id: int) -> bool:
     async with db.execute(
         """
         SELECT count
@@ -254,11 +229,7 @@ async def draw_card(
 
         card_id = safe_int(card["id"])
         rarity = str(card["rarity"])
-        duplicate = await add_card_to_inventory(
-            db,
-            user_id,
-            card_id,
-        )
+        duplicate = await add_card_to_inventory(db, user_id, card_id)
 
         compensation = (
             DUPLICATE_COMPENSATION.get(rarity, 5)
@@ -276,46 +247,29 @@ async def draw_card(
                 (compensation, user_id),
             )
 
-        # Квесты подключаются отдельно; импортируем внутри функции,
-        # чтобы не создавать циклический импорт при старте.
+        # Import locally to avoid a circular import during startup.
         try:
             from handlers.quests import update_quest_progress
 
-            await update_quest_progress(
-                user_id,
-                "fem",
-                1,
-            )
+            await update_quest_progress(user_id, "fem", 1)
 
             if rarity in {
                 "Легендарное",
                 "Фембойский артефакт",
                 "Редчайший фем",
             }:
-                await update_quest_progress(
-                    user_id,
-                    "rare_card",
-                    1,
-                )
+                await update_quest_progress(user_id, "rare_card", 1)
 
             if vip and force_duplicate:
-                await update_quest_progress(
-                    user_id,
-                    "vip_card",
-                    1,
-                )
+                await update_quest_progress(user_id, "vip_card", 1)
         except Exception:
             logger.exception("Не удалось обновить квест за карту")
 
-        # Опыт начисляется здесь атомарно с картой.
+        # Award experience atomically with the card where possible.
         try:
             from handlers.quests import award_experience
 
-            await award_experience(
-                db,
-                user_id,
-                2,
-            )
+            await award_experience(db, user_id, 2)
         except ImportError:
             await db.execute(
                 """
@@ -338,11 +292,7 @@ async def draw_card(
         }
 
 
-def card_caption(
-    card: dict[str, Any],
-    *,
-    second: bool = False,
-) -> str:
+def card_caption(card: dict[str, Any], *, second: bool = False) -> str:
     title = (
         "👑💖 <b>VIP-БОНУС: ВТОРАЯ КАРТА!</b> 💖👑"
         if second
@@ -358,31 +308,20 @@ def card_caption(
     ]
 
     if card["duplicate"]:
-        lines.append(
-            "\n🔁 <i>Дубликат! Его можно использовать "
-            "для крафта или обмена.</i>"
-        )
+        lines.append("\n🔁 <i>Дубликат! Его можно использовать для крафта или обмена.</i>")
     else:
-        lines.append(
-            "\n🆕 <i>Новая карта в твоей коллекции!</i>"
-        )
+        lines.append("\n🆕 <i>Новая карта в твоей коллекции!</i>")
 
     if card["compensation"]:
         lines.append(
-            f"💰 VIP-компенсация: "
-            f"<b>+{safe_int(card['compensation'])} 🪙</b>"
+            f"💰 VIP-компенсация: <b>+{safe_int(card['compensation'])} 🪙</b>"
         )
 
     lines.append("💫 Опыт: <b>+2</b>")
-
     return "\n".join(lines)
 
 
-async def cooldown_seconds(
-    db,
-    user_id: int,
-    timestamp: float,
-) -> float:
+async def cooldown_seconds(db, user_id: int, timestamp: float) -> float:
     async with db.execute(
         """
         SELECT custom_cd_hours,
@@ -398,18 +337,9 @@ async def cooldown_seconds(
     if not user:
         return 3 * 3600
 
-    custom_expiry = safe_float(
-        user["custom_cd_expires"]
-    )
-
-    if (
-        custom_expiry == -1
-        or custom_expiry > timestamp
-    ):
-        return max(
-            0,
-            safe_float(user["custom_cd_hours"], 3) * 3600,
-        )
+    custom_expiry = safe_float(user["custom_cd_expires"])
+    if custom_expiry == -1 or custom_expiry > timestamp:
+        return max(0, safe_float(user["custom_cd_hours"], 3) * 3600)
 
     if safe_float(user["vip_until"]) > timestamp:
         return 2 * 3600
@@ -418,14 +348,12 @@ async def cooldown_seconds(
 
 
 @router.message(
-    lambda message: command_is(
-        message,
-        "фем",
-        "fem",
-        "foto",
-    )
+    lambda message: command_is(message, "фем", "fem", "foto")
 )
 async def fem_command(message: Message) -> None:
+    if not message.from_user:
+        return
+
     user_id = message.from_user.id
 
     async with user_lock(user_id):
@@ -451,10 +379,7 @@ async def fem_command(message: Message) -> None:
                 await message.answer("💔 Сначала запусти бота через /start.")
                 return
 
-            attack_block = safe_float(
-                user["attack_block_until"]
-            )
-
+            attack_block = safe_float(user["attack_block_until"])
             if attack_block > timestamp:
                 await message.answer(
                     "🚫💔 <b>Сбор карт временно запрещён!</b>\n"
@@ -462,46 +387,31 @@ async def fem_command(message: Message) -> None:
                 )
                 return
 
-            cooldown = await cooldown_seconds(
-                db,
-                user_id,
-                timestamp,
-            )
-
-            last_fem = safe_float(
-                user["last_fem_time"]
-            )
+            cooldown = await cooldown_seconds(db, user_id, timestamp)
+            last_fem = safe_float(user["last_fem_time"])
             elapsed = timestamp - last_fem
-
-            skips = safe_int(
-                user["cd_resets_count"]
-            )
-            skip_expiry = safe_float(
-                user["cd_reset_expires"]
-            )
+            skips = safe_int(user["cd_resets_count"])
+            skip_expiry = safe_float(user["cd_reset_expires"])
 
             if skip_expiry <= timestamp:
                 skips = 0
 
             if elapsed < cooldown:
-                remaining_sec = int(cooldown - elapsed)
-                hours = remaining_sec // 3600
-                minutes = (remaining_sec % 3600) // 60
+                if skips <= 0:
+                    remaining_sec = int(cooldown - elapsed)
+                    hours = remaining_sec // 3600
+                    minutes = (remaining_sec % 3600) // 60
 
-                if hours > 0:
-                    time_str = f"<b>{hours} ч {minutes} мин</b>"
-                else:
-                    time_str = f"<b>{minutes} мин</b>"
+                    if hours > 0:
+                        time_str = f"<b>{hours} ч {minutes} мин</b>"
+                    else:
+                        time_str = f"<b>{minutes} мин</b>"
 
-                await message.answer(
-                    f"⏳✨ <b>ЕЩЁ РАНО!</b> ✨⏳\n\n"
-                    f"💖 Выбивать фембоев можно через: {time_str}"
-                )
-                 return
-
-
-
-
+                    await message.answer(
+                        "⏳✨ <b>ЕЩЁ РАНО!</b> ✨⏳\n\n"
+                        f"💖 Выбивать фембоев можно через: {time_str}"
+                    )
+                    return
 
                 skips -= 1
                 await db.execute(
@@ -511,11 +421,7 @@ async def fem_command(message: Message) -> None:
                         cd_reset_expires = ?
                     WHERE user_id = ?
                     """,
-                    (
-                        skips,
-                        skip_expiry if skips else 0,
-                        user_id,
-                    ),
+                    (skips, skip_expiry if skips else 0, user_id),
                 )
 
             await db.execute(
@@ -530,22 +436,13 @@ async def fem_command(message: Message) -> None:
             vip = safe_float(user["vip_until"]) > timestamp
             lucky = safe_float(user["luck_expires"]) > timestamp
 
-        first = await draw_card(
-            user_id,
-            vip=vip,
-            lucky=lucky,
-        )
+        first = await draw_card(user_id, vip=vip, lucky=lucky)
 
         if not first:
-            await message.answer(
-                "😿🎴 В библиотеке пока нет карт."
-            )
+            await message.answer("😿🎴 В библиотеке пока нет карт.")
             return
 
         markup = await card_keyboard(message.bot)
-
-
-
         await message.answer_photo(
             photo=first["file_id"],
             caption=card_caption(first),
@@ -559,7 +456,6 @@ async def fem_command(message: Message) -> None:
                 lucky=lucky,
                 force_duplicate=True,
             )
-
             if second:
                 await asyncio.sleep(0.2)
                 await message.answer_photo(
@@ -568,7 +464,7 @@ async def fem_command(message: Message) -> None:
                     reply_markup=markup,
                 )
 
-        # Сундук появляется только после успешного получения карты.
+        # Spawn a chest only after successfully obtaining a card.
         try:
             from handlers.chests import maybe_spawn_after_fem
 
@@ -578,15 +474,12 @@ async def fem_command(message: Message) -> None:
 
 
 @router.message(
-    lambda message: command_is(
-        message,
-        "крафт",
-        "craft",
-    )
+    lambda message: command_is(message, "крафт", "craft")
 )
-async def card_craft_command(
-    message: Message,
-) -> None:
+async def card_craft_command(message: Message) -> None:
+    if not message.from_user:
+        return
+
     async with connect() as db:
         async with db.execute(
             """
@@ -612,8 +505,8 @@ async def card_craft_command(
 
     if not rarities:
         await message.answer(
-            "💔 Для крафта нужны 3 свободных дубликата "
-            "одной редкости. Основная копия не тратится!"
+            "💔 Для крафта нужны 3 свободных дубликата одной редкости. "
+            "Основная копия не тратится!"
         )
         return
 
@@ -639,24 +532,14 @@ async def card_craft_command(
     )
 
 
-@router.callback_query(
-    F.data.startswith("craft:card:")
-)
-async def card_craft_callback(
-    callback: CallbackQuery,
-) -> None:
+@router.callback_query(F.data.startswith("craft:card:"))
+async def card_craft_callback(callback: CallbackQuery) -> None:
     try:
-        rarity_index = int(
-            (callback.data or "").rsplit(":", 1)[-1]
-        )
+        rarity_index = int((callback.data or "").rsplit(":", 1)[-1])
         rarity = RARITIES[rarity_index]
         target_rarity = RARITIES[rarity_index + 1]
     except (ValueError, IndexError):
-        await answer_callback(
-            callback,
-            "Некорректная редкость",
-            alert=True,
-        )
+        await answer_callback(callback, "Некорректная редкость", alert=True)
         return
 
     user_id = callback.from_user.id
@@ -705,7 +588,6 @@ async def card_craft_callback(
                 return
 
             remaining = 3
-
             for row in rows:
                 free = max(0, safe_int(row["count"]) - 1)
                 take = min(free, remaining)
@@ -718,24 +600,15 @@ async def card_craft_callback(
                         WHERE id = ?
                           AND count >= ?
                         """,
-                        (
-                            take,
-                            safe_int(row["id"]),
-                            take + 1,
-                        ),
+                        (take, safe_int(row["id"]), take + 1),
                     )
 
                 remaining -= take
-
                 if remaining == 0:
                     break
 
             gamble = rarity_index >= RARITY_INDEX["Легендарное"]
-            success = (
-                random.random() < 0.35
-                if gamble
-                else True
-            )
+            success = random.random() < 0.35 if gamble else True
 
             if not success:
                 coins = random.choices(
@@ -790,22 +663,20 @@ async def card_craft_callback(
                 card_file_id = target["file_id"]
 
     if card_file_id:
-        await callback.message.answer_photo(
-            photo=card_file_id,
-            caption=text,
-        )
+        await callback.message.answer_photo(photo=card_file_id, caption=text)
     else:
         await callback.message.answer(text)
 
     await answer_callback(callback)
 
-from aiogram.types import InputMediaPhoto
 
 @router.message(lambda message: command_is(message, "мои карты", "альбом"))
 async def my_cards_album_cmd(message: Message) -> None:
-    await show_card_album_page(message, message.from_user.id, page=0)
+    if message.from_user:
+        await show_card_album_page(message, message.from_user.id, page=0)
 
-async def show_card_album_page(event, user_id: int, page: int):
+
+async def show_card_album_page(event, user_id: int, page: int) -> None:
     async with connect() as db:
         async with db.execute(
             """
@@ -828,7 +699,7 @@ async def show_card_album_page(event, user_id: int, page: int):
         return
 
     total = len(cards)
-    page = page % total  # Зацикливание страниц
+    page = page % total
     card = cards[page]
 
     text = (
@@ -842,9 +713,18 @@ async def show_card_album_page(event, user_id: int, page: int):
     markup = InlineKeyboardMarkup(
         inline_keyboard=[
             [
-                InlineKeyboardButton(text="◀️ Назад", callback_data=f"album:{page - 1}"),
-                InlineKeyboardButton(text=f"{page + 1}/{total}", callback_data="album:noop"),
-                InlineKeyboardButton(text="Вперёд ▶️", callback_data=f"album:{page + 1}"),
+                InlineKeyboardButton(
+                    text="◀️ Назад",
+                    callback_data=f"album:{page - 1}",
+                ),
+                InlineKeyboardButton(
+                    text=f"{page + 1}/{total}",
+                    callback_data="album:noop",
+                ),
+                InlineKeyboardButton(
+                    text="Вперёд ▶️",
+                    callback_data=f"album:{page + 1}",
+                ),
             ]
         ]
     )
@@ -852,19 +732,34 @@ async def show_card_album_page(event, user_id: int, page: int):
     if isinstance(event, CallbackQuery):
         try:
             await event.message.edit_media(
-                media=InputMediaPhoto(media=card["file_id"], caption=text, parse_mode="HTML"),
+                media=InputMediaPhoto(
+                    media=card["file_id"],
+                    caption=text,
+                    parse_mode="HTML",
+                ),
                 reply_markup=markup,
             )
         except Exception:
             pass
         await answer_callback(event)
     else:
-        await event.answer_photo(photo=card["file_id"], caption=text, reply_markup=markup)
+        await event.answer_photo(
+            photo=card["file_id"],
+            caption=text,
+            reply_markup=markup,
+        )
+
 
 @router.callback_query(F.data.startswith("album:"))
-async def album_pagination_callback(callback: CallbackQuery):
+async def album_pagination_callback(callback: CallbackQuery) -> None:
     if callback.data == "album:noop":
         await answer_callback(callback)
         return
-    page = int(callback.data.split(":")[1])
+
+    try:
+        page = int((callback.data or "").split(":", 1)[1])
+    except (ValueError, IndexError):
+        await answer_callback(callback, "Некорректная страница", alert=True)
+        return
+
     await show_card_album_page(callback, callback.from_user.id, page=page)
